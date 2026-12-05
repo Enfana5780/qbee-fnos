@@ -1,0 +1,129 @@
+#!/bin/bash
+# Create the initial qBittorrent configuration and prepare persistent directories.
+
+set -u
+
+: "${TRIM_APPDEST:?missing TRIM_APPDEST}"
+: "${TRIM_PKGVAR:?missing TRIM_PKGVAR}"
+: "${TRIM_PKGETC:?missing TRIM_PKGETC}"
+
+APP_NAME="${TRIM_APPNAME:-qbittorrent-ee}"
+# qBittorrent reads <profile base>/qBittorrent/config/qBittorrent.conf.
+# cmd/main passes TRIM_PKGVAR as --profile, so write the config there.
+PROFILE="${TRIM_PKGVAR}/qBittorrent"
+CONF="${PROFILE}/config/qBittorrent.conf"
+PORT_FILE="${TRIM_PKGETC}/webui_port"
+TEMPLATE="${TRIM_APPDEST}/defaults/qBittorrent.conf.template"
+SETUP_SCRIPT="${TRIM_APPDEST}/bin/setup_config.py"
+BINARY="${TRIM_APPDEST}/bin/qbittorrent-nox"
+LOG_DIR="${TRIM_PKGVAR}/logs"
+BT_PORT=63219
+
+log_error() {
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        printf '%s\n' "$*" > "$TRIM_TEMP_LOGFILE"
+    else
+        printf '%s\n' "$*" >&2
+    fi
+}
+
+if [ ! -f "$BINARY" ]; then
+    log_error "安装失败：未找到 qbittorrent-nox 二进制文件。"
+    exit 1
+fi
+
+if [ ! -f "$SETUP_SCRIPT" ]; then
+    log_error "安装失败：未找到 setup_config.py。"
+    exit 1
+fi
+
+if [ ! -f "$TEMPLATE" ]; then
+    log_error "安装失败：未找到 qBittorrent 配置模板。"
+    exit 1
+fi
+
+USERNAME="${wizard_username:-admin}"
+PASSWORD="${wizard_password:-}"
+WEBUI_PORT="${wizard_webui_port:-${TRIM_SERVICE_PORT:-8085}}"
+
+if [ -z "$PASSWORD" ]; then
+    log_error "安装失败：缺少 WebUI 密码，请重新运行安装向导。"
+    exit 1
+fi
+
+DOWNLOAD_PATH="${TRIM_DATA_SHARE_PATHS:-}"
+DOWNLOAD_PATH="${DOWNLOAD_PATH%%:*}"
+if [ -z "$DOWNLOAD_PATH" ] || [ ! -d "$DOWNLOAD_PATH" ]; then
+    DOWNLOAD_PATH="${TRIM_PKGVAR}/downloads"
+fi
+if ! mkdir -p "$DOWNLOAD_PATH" 2>/dev/null; then
+    log_error "安装失败：无法创建下载目录 ${DOWNLOAD_PATH}。"
+    exit 1
+fi
+
+mkdir -p "${PROFILE}/config" "$LOG_DIR" "$TRIM_PKGETC" || {
+    log_error "安装失败：无法创建应用数据目录。"
+    exit 1
+}
+
+# Leftovers from a crashed qBittorrent can make it ignore the config we write.
+rm -f "${PROFILE}/config/qBittorrent_new.conf" \
+      "${PROFILE}/config/lockfile" \
+      "${PROFILE}/config/ipc-socket" 2>/dev/null || true
+
+chmod +x "$BINARY" 2>/dev/null || true
+
+if ! printf '%s' "$PASSWORD" | python3 "$SETUP_SCRIPT" \
+    --config "$CONF" \
+    --template "$TEMPLATE" \
+    --port-file "$PORT_FILE" \
+    --username "$USERNAME" \
+    --port "$WEBUI_PORT" \
+    --download-path "$DOWNLOAD_PATH" \
+    --bt-port "$BT_PORT"; then
+    log_error "安装失败：生成 qBittorrent 配置失败。"
+    exit 1
+fi
+
+chmod 600 "$CONF" 2>/dev/null || true
+chmod 644 "$PORT_FILE" 2>/dev/null || true
+
+APP_USER="${TRIM_USERNAME:-}"
+APP_GROUP="${TRIM_GROUPNAME:-}"
+if [ -z "$APP_USER" ] && [ -n "${TRIM_UID:-}" ]; then
+    APP_USER=$(id -nu "$TRIM_UID" 2>/dev/null || true)
+fi
+if [ -z "$APP_GROUP" ] && [ -n "${TRIM_GID:-}" ]; then
+    APP_GROUP=$(id -ng "$TRIM_GID" 2>/dev/null || true)
+fi
+if [ -z "$APP_USER" ] && [ -d "$TRIM_PKGVAR" ]; then
+    APP_USER=$(stat -c '%U' "$TRIM_PKGVAR" 2>/dev/null || true)
+fi
+if [ -z "$APP_GROUP" ]; then
+    APP_GROUP="$APP_USER"
+fi
+
+if [ "$(id -u)" -eq 0 ] && [ -n "$APP_USER" ]; then
+    if ! chown -R "${APP_USER}:${APP_GROUP}" "$PROFILE" "$LOG_DIR" "$TRIM_PKGETC" 2>/dev/null; then
+        log_error "安装失败：无法把 ${PROFILE} 的 owner 设置为 ${APP_USER}:${APP_GROUP}。"
+        exit 1
+    fi
+    chmod 700 "$PROFILE" 2>/dev/null || true
+    chmod 600 "$CONF" 2>/dev/null || true
+
+    # The app runs as APP_USER; verify it can actually read what we wrote.
+    if command -v runuser >/dev/null 2>&1; then
+        if ! runuser -u "$APP_USER" -- test -r "$CONF"; then
+            log_error "安装失败：应用用户 ${APP_USER} 无法读取 ${CONF}，请检查目录权限。"
+            exit 1
+        fi
+    elif command -v su >/dev/null 2>&1; then
+        if ! su -s /bin/sh "$APP_USER" -c "test -r '$CONF'"; then
+            log_error "安装失败：应用用户 ${APP_USER} 无法读取 ${CONF}，请检查目录权限。"
+            exit 1
+        fi
+    fi
+fi
+
+echo "qBittorrent 已安装：WebUI 端口 ${WEBUI_PORT}，下载目录 ${DOWNLOAD_PATH}"
+exit 0

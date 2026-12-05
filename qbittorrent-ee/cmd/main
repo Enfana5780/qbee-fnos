@@ -1,0 +1,328 @@
+#!/bin/bash
+# Lifecycle controller for qBittorrent Enhanced Edition.
+
+set -u
+
+: "${TRIM_APPDEST:?missing TRIM_APPDEST}"
+: "${TRIM_PKGVAR:?missing TRIM_PKGVAR}"
+: "${TRIM_PKGETC:?missing TRIM_PKGETC}"
+: "${TRIM_PKGTMP:?missing TRIM_PKGTMP}"
+
+APP_NAME="${TRIM_APPNAME:-qbittorrent-ee}"
+BIN="${TRIM_APPDEST}/bin/qbittorrent-nox"
+# qBittorrent appends "qBittorrent" to --profile, so pass the package data
+# directory as the profile base. The actual config then lives in
+# ${TRIM_PKGVAR}/qBittorrent/config/qBittorrent.conf, which is where
+# install_callback writes it.
+PROFILE="${TRIM_PKGVAR}"
+CONF="${PROFILE}/qBittorrent/config/qBittorrent.conf"
+PORT_FILE="${TRIM_PKGETC}/webui_port"
+PID_FILE="${TRIM_PKGTMP}/${APP_NAME}.pid"
+LOG_DIR="${TRIM_PKGVAR}/logs"
+LOG_FILE="${LOG_DIR}/qbittorrent.log"
+ERROR_LOG="${TRIM_TEMP_LOGFILE:-/tmp/${APP_NAME}-lifecycle.log}"
+BT_PORT=63219
+DEFAULT_PORT=8085
+LOG_MAX_SIZE=5242880
+
+log_msg() {
+    mkdir -p "$LOG_DIR" 2>/dev/null || true
+    printf '%s - %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG_FILE" 2>/dev/null || true
+}
+
+log_error() {
+    printf '%s\n' "$*" > "$ERROR_LOG" 2>/dev/null || printf '%s\n' "$*" >&2
+    log_msg "ERROR: $*"
+}
+
+rotate_log() {
+    [ -f "$LOG_FILE" ] || return 0
+    local size
+    size=$(stat -c%s "$LOG_FILE" 2>/dev/null || stat -f%z "$LOG_FILE" 2>/dev/null || echo 0)
+    if [ "$size" -gt "$LOG_MAX_SIZE" ]; then
+        rm -f "${LOG_FILE}.1"
+        mv "$LOG_FILE" "${LOG_FILE}.1" 2>/dev/null || true
+    fi
+}
+
+get_port() {
+    local port=""
+
+    if [ -n "${TRIM_SERVICE_PORT:-}" ] && [[ "$TRIM_SERVICE_PORT" =~ ^[0-9]+$ ]]; then
+        port="$TRIM_SERVICE_PORT"
+    fi
+
+    if [ -z "$port" ] && [ -r "$PORT_FILE" ]; then
+        port=$(head -n 1 "$PORT_FILE" | tr -d '[:space:]')
+    fi
+
+    if [ -z "$port" ] && [ -r "$CONF" ]; then
+        port=$(awk '
+            /^\[/ { in_webui = ($0 == "[WebUI]") }
+            in_webui && /^[ \t]*Port[ \t]*=/ {
+                sub(/^[ \t]*Port[ \t]*=/, ""); value = $0; exit
+            }
+            /^[ \t]*WebUI\\Port[ \t]*=/ {
+                sub(/^[ \t]*WebUI\\Port[ \t]*=/, ""); value = $0
+            }
+            END { if (value != "") print value }
+        ' "$CONF" 2>/dev/null | tr -d '[:space:]')
+    fi
+
+    if ! [[ "$port" =~ ^[0-9]+$ ]]; then
+        port="$DEFAULT_PORT"
+    fi
+
+    if [ "$port" -lt 1024 ] || [ "$port" -gt 65535 ]; then
+        port="$DEFAULT_PORT"
+    fi
+
+    printf '%s' "$port"
+}
+
+process_matches() {
+    local pid="$1"
+    [ -n "$pid" ] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+
+    local cmdline=""
+    if [ -r "/proc/${pid}/cmdline" ]; then
+        cmdline=$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null || true)
+    else
+        cmdline=$(ps -p "$pid" -o args= 2>/dev/null || true)
+    fi
+
+    [[ "$cmdline" == *"qbittorrent-nox"* ]] || return 1
+    case " ${cmdline} " in
+        *" --profile=${PROFILE} "*) ;;
+        *) return 1 ;;
+    esac
+    return 0
+}
+
+find_pid() {
+    local pid=""
+    if [ -r "$PID_FILE" ]; then
+        pid=$(head -n 1 "$PID_FILE" | tr -d '[:space:]')
+        if process_matches "$pid"; then
+            printf '%s' "$pid"
+            return 0
+        fi
+        rm -f "$PID_FILE"
+    fi
+
+    pid=$(pgrep -f -- "qbittorrent-nox.*--profile=${PROFILE}" 2>/dev/null | head -n 1 || true)
+    if process_matches "$pid"; then
+        printf '%s' "$pid"
+        return 0
+    fi
+    return 1
+}
+
+is_running() {
+    find_pid >/dev/null 2>&1
+}
+
+config_dir() {
+    printf '%s/qBittorrent/config' "$PROFILE"
+}
+
+cleanup_stale_files() {
+    # qBittorrent keeps a lockfile and may leave a _new.conf after an unclean
+    # shutdown. Both can make it ignore the generated configuration.
+    rm -f "$(config_dir)/qBittorrent_new.conf" \
+          "$(config_dir)/lockfile" \
+          "$(config_dir)/ipc-socket" 2>/dev/null || true
+}
+
+conf_value() {
+    local section="$1" key="$2"
+    awk -v section="$section" -v key="$key" '
+        /^\[/ { in_section = ($0 == "[" section "]") }
+        in_section && index($0, key "=") == 1 {
+            print substr($0, length(key) + 2)
+            exit
+        }
+    ' "$CONF" 2>/dev/null
+}
+
+log_config_state() {
+    local owner mode username hash_state
+    owner=$(stat -c '%U:%G' "$CONF" 2>/dev/null || echo unknown)
+    mode=$(stat -c '%a' "$CONF" 2>/dev/null || echo unknown)
+    username=$(conf_value "WebUI" "Username")
+    if grep -q '^Password_PBKDF2="*@ByteArray(' "$CONF" 2>/dev/null; then
+        hash_state="present"
+    else
+        hash_state="missing"
+    fi
+    log_msg "Config: ${CONF} (owner=${owner}, mode=${mode}, username=${username:-unset}, password_hash=${hash_state})"
+}
+
+port_is_free() {
+    local port="$1"
+    python3 - "$port" <<'PY'
+import errno
+import socket
+import sys
+
+port = int(sys.argv[1])
+for family, address, ipv6_only in (
+    (socket.AF_INET, "0.0.0.0", False),
+    (socket.AF_INET6, "::", True),
+):
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if ipv6_only:
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        sock.bind((address, port))
+    except OSError as exc:
+        if family == socket.AF_INET6 and exc.errno in (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL):
+            continue
+        sys.exit(1)
+    finally:
+        sock.close()
+PY
+}
+
+start_process() {
+    if is_running; then
+        log_msg "Already running."
+        return 0
+    fi
+
+    if [ ! -x "$BIN" ]; then
+        log_error "启动失败：qbittorrent-nox 不存在或不可执行：$BIN"
+        return 1
+    fi
+
+    if [ ! -f "$CONF" ]; then
+        log_error "启动失败：配置文件不存在，请重新执行安装向导：$CONF"
+        return 1
+    fi
+
+    if [ ! -r "$CONF" ]; then
+        log_error "启动失败：当前用户无法读取配置文件 ${CONF}，请检查文件 owner/权限。"
+        return 1
+    fi
+
+    chmod 600 "$CONF" 2>/dev/null || true
+    cleanup_stale_files
+    log_config_state
+
+    local port
+    port=$(get_port)
+    if ! [[ "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1024 ] || [ "$port" -gt 65535 ]; then
+        log_error "启动失败：WebUI 端口不合法：$port"
+        return 1
+    fi
+
+    if ! port_is_free "$port"; then
+        log_error "启动失败：WebUI 端口 ${port} 已被其他程序占用。"
+        return 1
+    fi
+
+    mkdir -p "$LOG_DIR" "$PROFILE/config" "$TRIM_PKGTMP" "${TRIM_PKGHOME:-${TRIM_PKGVAR}/home}" 2>/dev/null || true
+    rotate_log
+
+    ulimit -n 65535 2>/dev/null || ulimit -n "$(ulimit -Hn 2>/dev/null || echo 1024)" 2>/dev/null || true
+    # Keep qBittorrent's rewritten config (which contains the password hash)
+    # private to the app user.
+    umask 077
+    export HOME="${TRIM_PKGHOME:-${TRIM_PKGVAR}/home}"
+    export XDG_CACHE_HOME="${TRIM_PKGTMP}/cache"
+    export XDG_RUNTIME_DIR="${TRIM_PKGTMP}/runtime"
+    mkdir -p "$XDG_CACHE_HOME" "$XDG_RUNTIME_DIR" 2>/dev/null || true
+    chmod 700 "$XDG_RUNTIME_DIR" 2>/dev/null || true
+
+    local log_offset
+    log_offset=$(stat -c%s "$LOG_FILE" 2>/dev/null || echo 0)
+
+    log_msg "Starting qBittorrent on WebUI port ${port}..."
+    cd "$TRIM_APPDEST/bin" || {
+        log_error "启动失败：无法进入应用目录 ${TRIM_APPDEST}/bin"
+        return 1
+    }
+
+    nohup "$BIN" \
+        --profile="$PROFILE" \
+        --webui-port="$port" \
+        --confirm-legal-notice \
+        >> "$LOG_FILE" 2>&1 &
+    local pid=$!
+    printf '%s\n' "$pid" > "$PID_FILE"
+
+    local i
+    for i in $(seq 1 60); do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            log_error "启动失败：qBittorrent 进程已退出，请查看日志 ${LOG_FILE}"
+            tail -n 30 "$LOG_FILE" >> "$ERROR_LOG" 2>/dev/null || true
+            rm -f "$PID_FILE"
+            return 1
+        fi
+        if (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null; then
+            log_msg "qBittorrent started, pid=${pid}, port=${port}."
+            if tail -c "+$((log_offset + 1))" "$LOG_FILE" 2>/dev/null \
+                | grep -q "temporary password"; then
+                log_error "警告：qBittorrent 未读取 ${CONF}，生成了临时密码。请检查配置路径和文件权限。"
+            fi
+            return 0
+        fi
+        sleep 0.5
+    done
+
+    log_error "启动失败：等待 WebUI 端口 ${port} 就绪超时，请查看日志 ${LOG_FILE}"
+    tail -n 30 "$LOG_FILE" >> "$ERROR_LOG" 2>/dev/null || true
+    kill -TERM "$pid" 2>/dev/null || true
+    rm -f "$PID_FILE"
+    return 1
+}
+
+stop_process() {
+    local pid
+    pid=$(find_pid 2>/dev/null || true)
+
+    if [ -z "$pid" ]; then
+        rm -f "$PID_FILE"
+        log_msg "Not running."
+        return 0
+    fi
+
+    log_msg "Stopping qBittorrent, pid=${pid}..."
+    kill -TERM "$pid" 2>/dev/null || true
+
+    local i
+    for i in $(seq 1 30); do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            rm -f "$PID_FILE"
+            log_msg "qBittorrent stopped."
+            return 0
+        fi
+        sleep 1
+    done
+
+    log_msg "qBittorrent did not exit in 30s, sending KILL."
+    kill -KILL "$pid" 2>/dev/null || true
+    sleep 1
+    rm -f "$PID_FILE"
+    return 0
+}
+
+case "${1:-}" in
+    start)
+        start_process
+        ;;
+    stop)
+        stop_process
+        ;;
+    status)
+        if is_running; then
+            exit 0
+        fi
+        exit 3
+        ;;
+    *)
+        exit 1
+        ;;
+esac

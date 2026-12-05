@@ -1,0 +1,11 @@
+#!/bin/bash
+# Stop the application before uninstall.
+
+set -u
+
+APP_DIR="/var/apps/${TRIM_APPNAME:-qbittorrent-ee}"
+if [ -x "$APP_DIR/cmd/main" ]; then
+    "$APP_DIR/cmd/main" stop >/dev/null 2>&1 || true
+fi
+
+exit 0

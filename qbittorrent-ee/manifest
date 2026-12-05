@@ -1,0 +1,16 @@
+appname               = qbittorrent-ee
+version               = 5.3.1-13
+display_name          = qBittorrent EE
+desc                  = qBittorrent Enhanced Edition 5.3.1.10 原生应用。内置 WebUI，安装时可设置 WebUI 用户名、密码和端口。<br><br>支持反吸血、RSS 订阅、搜索插件等增强功能。<br><br>上游项目：<a href="https://github.com/c0re100/qBittorrent-Enhanced-Edition" target="_blank">c0re100/qBittorrent-Enhanced-Edition</a>
+platform              = x86
+source                = thirdparty
+maintainer            = self
+maintainer_url        = https://github.com/c0re100/qBittorrent-Enhanced-Edition
+distributor           = self
+os_min_version        = 1.2.1200
+desktop_uidir         = ui
+desktop_applaunchname = qbittorrent-ee.main
+service_port          = ${wizard_webui_port}
+checkport             = true
+ctl_stop              = true
+changelog             = 修复 qBittorrent 实际 profile 路径与安装脚本写入路径不一致的问题（导致 WebUI 回退为默认 admin 和临时密码）。启动时会校验/修正配置文件权限（600），使用 umask 077，清理 qBittorrent_new.conf 和 lockfile，并在日志中记录配置路径/owner/用户名与临时密码警告。

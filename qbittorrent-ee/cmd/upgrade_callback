@@ -1,0 +1,89 @@
+#!/bin/bash
+# Keep existing configuration and torrent data, only repair permissions and port file.
+
+set -u
+
+: "${TRIM_APPDEST:?missing TRIM_APPDEST}"
+: "${TRIM_PKGVAR:?missing TRIM_PKGVAR}"
+: "${TRIM_PKGETC:?missing TRIM_PKGETC}"
+
+PROFILE="${TRIM_PKGVAR}/qBittorrent"
+CONF="${PROFILE}/config/qBittorrent.conf"
+PORT_FILE="${TRIM_PKGETC}/webui_port"
+BINARY="${TRIM_APPDEST}/bin/qbittorrent-nox"
+
+log_error() {
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        printf '%s\n' "$*" > "$TRIM_TEMP_LOGFILE"
+    else
+        printf '%s\n' "$*" >&2
+    fi
+}
+
+if [ ! -f "$CONF" ]; then
+    log_error "升级失败：未找到已有 qBittorrent 配置 ${CONF}。"
+    exit 1
+fi
+
+mkdir -p "${PROFILE}/config" "${TRIM_PKGETC}" "${TRIM_PKGVAR}/logs" 2>/dev/null || true
+rm -f "${PROFILE}/config/qBittorrent_new.conf" \
+      "${PROFILE}/config/lockfile" \
+      "${PROFILE}/config/ipc-socket" 2>/dev/null || true
+chmod +x "$BINARY" 2>/dev/null || true
+chmod 600 "$CONF" 2>/dev/null || true
+
+PORT="${TRIM_SERVICE_PORT:-}"
+if [ -z "$PORT" ] && [ -r "$PORT_FILE" ]; then
+    PORT=$(head -n 1 "$PORT_FILE" | tr -d '[:space:]')
+fi
+if [ -z "$PORT" ]; then
+    PORT=$(awk '
+        /^\[/ { in_webui = ($0 == "[WebUI]") }
+        in_webui && /^[ \t]*Port[ \t]*=/ {
+            sub(/^[ \t]*Port[ \t]*=/, ""); value = $0; exit
+        }
+        END { if (value != "") print value }
+    ' "$CONF" 2>/dev/null | tr -d '[:space:]')
+fi
+
+if [[ "$PORT" =~ ^[0-9]+$ ]] && [ "$PORT" -ge 1024 ] && [ "$PORT" -le 65535 ]; then
+    printf '%s\n' "$PORT" > "$PORT_FILE"
+    chmod 644 "$PORT_FILE" 2>/dev/null || true
+fi
+
+APP_USER="${TRIM_USERNAME:-}"
+APP_GROUP="${TRIM_GROUPNAME:-}"
+if [ -z "$APP_USER" ] && [ -n "${TRIM_UID:-}" ]; then
+    APP_USER=$(id -nu "$TRIM_UID" 2>/dev/null || true)
+fi
+if [ -z "$APP_GROUP" ] && [ -n "${TRIM_GID:-}" ]; then
+    APP_GROUP=$(id -ng "$TRIM_GID" 2>/dev/null || true)
+fi
+if [ -z "$APP_USER" ] && [ -d "$TRIM_PKGVAR" ]; then
+    APP_USER=$(stat -c '%U' "$TRIM_PKGVAR" 2>/dev/null || true)
+fi
+if [ -z "$APP_GROUP" ]; then
+    APP_GROUP="$APP_USER"
+fi
+
+if [ "$(id -u)" -eq 0 ] && [ -n "$APP_USER" ]; then
+    if ! chown -R "${APP_USER}:${APP_GROUP}" "$PROFILE" "${TRIM_PKGVAR}/logs" "$PORT_FILE" 2>/dev/null; then
+        log_error "升级失败：无法把 ${PROFILE} 的 owner 设置为 ${APP_USER}:${APP_GROUP}。"
+        exit 1
+    fi
+    chmod 600 "$CONF" 2>/dev/null || true
+
+    if command -v runuser >/dev/null 2>&1; then
+        if ! runuser -u "$APP_USER" -- test -r "$CONF"; then
+            log_error "升级失败：应用用户 ${APP_USER} 无法读取 ${CONF}，请检查目录权限。"
+            exit 1
+        fi
+    elif command -v su >/dev/null 2>&1; then
+        if ! su -s /bin/sh "$APP_USER" -c "test -r '$CONF'"; then
+            log_error "升级失败：应用用户 ${APP_USER} 无法读取 ${CONF}，请检查目录权限。"
+            exit 1
+        fi
+    fi
+fi
+
+exit 0

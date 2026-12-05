@@ -1,0 +1,8 @@
+build/
+tools/fnpack
+tools/fnpack-*
+*.fpk
+.DS_Store
+__pycache__/
+*.pyc
+qbittorrent-ee/app/bin/qbittorrent-nox

@@ -1,0 +1,13 @@
+{
+    ".url": {
+        "qbittorrent-ee.main": {
+            "title": "qBittorrent EE",
+            "icon": "images/icon_{0}.png",
+            "type": "url",
+            "protocol": "http",
+            "port": "${wizard_webui_port}",
+            "url": "/",
+            "allUsers": true
+        }
+    }
+}

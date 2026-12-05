@@ -1,0 +1,107 @@
+#!/bin/bash
+# Validate the install wizard values before the application files are installed.
+
+set -u
+
+APP_NAME="${TRIM_APPNAME:-qbittorrent-ee}"
+USERNAME="${wizard_username:-}"
+PASSWORD="${wizard_password:-}"
+PASSWORD_CONFIRM="${wizard_password_confirm:-}"
+WEBUI_PORT="${wizard_webui_port:-}"
+BT_PORT=63219
+
+log_error() {
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        printf '%s\n' "$*" > "$TRIM_TEMP_LOGFILE"
+    else
+        printf '%s\n' "$*" >&2
+    fi
+}
+
+if ! command -v python3 >/dev/null 2>&1; then
+    log_error "安装失败：系统缺少 python3，无法生成 qBittorrent 配置。"
+    exit 1
+fi
+
+if [ -z "$USERNAME" ]; then
+    log_error "安装失败：请填写 WebUI 用户名。"
+    exit 1
+fi
+
+if ! [[ "$USERNAME" =~ ^[A-Za-z0-9_.-]{1,32}$ ]]; then
+    log_error "安装失败：用户名只能包含字母、数字、下划线、点和短横线，长度 1-32。"
+    exit 1
+fi
+
+if [ -z "$PASSWORD" ]; then
+    log_error "安装失败：请填写 WebUI 密码。"
+    exit 1
+fi
+
+if [ "${#PASSWORD}" -lt 8 ] || [ "${#PASSWORD}" -gt 64 ]; then
+    log_error "安装失败：密码长度必须为 8-64 位。"
+    exit 1
+fi
+
+if [[ "$PASSWORD" == *$'\n'* ]] || [[ "$PASSWORD" == *$'\r'* ]]; then
+    log_error "安装失败：密码不能包含换行符。"
+    exit 1
+fi
+
+if [ "$PASSWORD" != "$PASSWORD_CONFIRM" ]; then
+    log_error "安装失败：两次输入的密码不一致。"
+    exit 1
+fi
+
+if ! [[ "$WEBUI_PORT" =~ ^[0-9]+$ ]]; then
+    log_error "安装失败：WebUI 端口必须是数字。"
+    exit 1
+fi
+
+if [ "$WEBUI_PORT" -lt 1024 ] || [ "$WEBUI_PORT" -gt 65535 ]; then
+    log_error "安装失败：WebUI 端口必须在 1024-65535 之间。"
+    exit 1
+fi
+
+if [ "$WEBUI_PORT" -eq "$BT_PORT" ]; then
+    log_error "安装失败：WebUI 端口不能与 BT 监听端口 ${BT_PORT} 相同。"
+    exit 1
+fi
+
+# If this is a reinstall, make sure an old instance is not holding the port.
+APP_DIR="/var/apps/${APP_NAME}"
+if [ -x "$APP_DIR/cmd/main" ] && "$APP_DIR/cmd/main" status >/dev/null 2>&1; then
+    "$APP_DIR/cmd/main" stop >/dev/null 2>&1 || true
+fi
+
+if ! python3 - "$WEBUI_PORT" <<'PY'
+import errno
+import socket
+import sys
+
+port = int(sys.argv[1])
+checks = [
+    (socket.AF_INET, "0.0.0.0", False),
+    (socket.AF_INET6, "::", True),
+]
+
+for family, address, ipv6_only in checks:
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if ipv6_only:
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        sock.bind((address, port))
+    except OSError as exc:
+        if family == socket.AF_INET6 and exc.errno in (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL):
+            continue
+        sys.exit(1)
+    finally:
+        sock.close()
+PY
+then
+    log_error "安装失败：端口 ${WEBUI_PORT} 已被其他程序占用，请换一个端口。"
+    exit 1
+fi
+
+exit 0

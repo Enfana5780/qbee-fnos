@@ -1,0 +1,12 @@
+#!/bin/bash
+# Clean up runtime files. Persistent data in var/ is left to fnOS.
+
+set -u
+
+TMP_DIR="${TRIM_PKGTMP:-}"
+if [ -n "$TMP_DIR" ]; then
+    rm -f "${TMP_DIR}/qbittorrent-ee.pid" 2>/dev/null || true
+    rm -rf "${TMP_DIR}/cache" 2>/dev/null || true
+fi
+
+exit 0

@@ -1,0 +1,70 @@
+[
+    {
+        "stepTitle": "qBittorrent WebUI 设置",
+        "items": [
+            {
+                "type": "tips",
+                "helpText": "设置 WebUI 登录账号和访问端口。端口范围 1024-65535，默认 8085；请确保端口未被其他应用占用。"
+            },
+            {
+                "type": "text",
+                "field": "wizard_username",
+                "label": "WebUI 用户名",
+                "initValue": "admin",
+                "rules": [
+                    {
+                        "required": true,
+                        "message": "请输入 WebUI 用户名"
+                    },
+                    {
+                        "pattern": "^[A-Za-z0-9_.-]{1,32}$",
+                        "message": "用户名只能包含字母、数字、下划线、点和短横线，长度 1-32"
+                    }
+                ]
+            },
+            {
+                "type": "password",
+                "field": "wizard_password",
+                "label": "WebUI 密码",
+                "rules": [
+                    {
+                        "required": true,
+                        "message": "请输入 WebUI 密码"
+                    },
+                    {
+                        "min": 8,
+                        "max": 64,
+                        "message": "密码长度应为 8-64 位"
+                    }
+                ]
+            },
+            {
+                "type": "password",
+                "field": "wizard_password_confirm",
+                "label": "确认密码",
+                "rules": [
+                    {
+                        "required": true,
+                        "message": "请再次输入密码"
+                    }
+                ]
+            },
+            {
+                "type": "text",
+                "field": "wizard_webui_port",
+                "label": "WebUI 端口",
+                "initValue": "8085",
+                "rules": [
+                    {
+                        "required": true,
+                        "message": "请输入 WebUI 端口"
+                    },
+                    {
+                        "pattern": "^[0-9]{4,5}$",
+                        "message": "请输入 1024-65535 之间的端口"
+                    }
+                ]
+            }
+        ]
+    }
+]
